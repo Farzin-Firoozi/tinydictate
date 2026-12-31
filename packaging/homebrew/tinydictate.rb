@@ -1,7 +1,7 @@
 cask "tinydictate" do
-  version "0.0.0"
+  version "0.1.0"
   # Written by scripts/release.sh.
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "1078d4ae4567b3b857492689e663190cab9c3702a6c4c68bf97a84369401c32c"
 
   url "https://github.com/Farzin-Firoozi/tinydictate/releases/download/v#{version}/TinyDictate-#{version}.zip"
   name "TinyDictate"
