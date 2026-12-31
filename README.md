@@ -38,11 +38,35 @@ open /Applications/TinyDictate.app
 - ✋ **Cancel:** press Esc. Text that is already typed stays.
 - 🌍 **Language:** follows your keyboard layout, or choose a downloaded language in the panel.
 - 🎬 **Audio and video files:** choose **Transcribe Audio or Video…** in the panel. The text is saved next to the file.
-- 💻 **Terminal:** `tinydictate video.mp4` prints the text. Add `--lang fa` to choose the language or `--save` to write a `.txt` next to each file.
+- 💻 **Terminal:** see [Use it in the terminal](#-use-it-in-the-terminal).
 
 ![The menu bar panel and the Settings window](docs/settings.png)
 
 💬 TinyDictate never presses Return, so it won't send a message for you.
+
+## 💻 Use it in the terminal
+
+Homebrew also installs the `tinydictate` command, which turns audio and video files into text. Download your languages in the app first.
+
+```bash
+tinydictate video.mp4                 # print the text
+tinydictate --lang fa video.mp4       # choose the language
+tinydictate --save one.mp4 two.mp4    # write a .txt next to each file
+tinydictate video.mp4 | pbcopy        # copy the text
+tinydictate --languages               # list your downloaded languages
+```
+
+- Without `--lang`, it detects which of your downloaded languages is spoken, once per file.
+- `--save` never overwrites: if `video.txt` exists, it writes `video 2.txt`.
+- It reads the formats macOS can open, such as MP4, MOV, M4A, MP3 and WAV. Convert others first: `ffmpeg -i video.mkv audio.wav`.
+- Errors go to stderr, and the exit code is 0 only if every file worked.
+
+If you built the app yourself, link the command first:
+
+```bash
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/TinyDictate.app/Contents/MacOS/TinyDictate /usr/local/bin/tinydictate
+```
 
 ## 🚧 Known limits
 
