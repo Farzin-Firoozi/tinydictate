@@ -7,34 +7,45 @@ struct AppError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// A loaded language pack. Live sessions keep it alive, so it can be dropped from the cache at any time.
+final class Model {
+    let pointer: OpaquePointer
+    init(_ pointer: OpaquePointer) { self.pointer = pointer }
+    deinit { tinyasr_free(pointer) }
+}
+
 /// Wraps the TinyASR C library. Call it from one queue only.
 final class Engine {
-    static let modelFiles = ["en": "en-ru-uk.tzf", "fa": "fa.tzf"]
-    private let dir: URL
-    private var models: [String: OpaquePointer] = [:]
+    private let dir: URL // the small files every language needs
+    private var loaded: [(file: String, model: Model)] = [] // most recent last
     private var lid: OpaquePointer?
 
-    init(modelDir: URL) { dir = modelDir }
+    init(sharedDir: URL) { dir = sharedDir }
 
-    private func model(_ lang: String) throws -> OpaquePointer {
-        if let m = models[lang] { return m }
-        guard let file = Self.modelFiles[lang] else { throw AppError("Unsupported language: \(lang)") }
+    private func model(_ lang: String) throws -> Model {
+        guard let pack = ModelStore.installedPack(for: lang) else {
+            throw AppError("\(Languages.name(lang)) is not downloaded yet.")
+        }
+        if let i = loaded.firstIndex(where: { $0.file == pack.file }) {
+            let hit = loaded.remove(at: i)
+            loaded.append(hit)
+            return hit.model
+        }
         var err = [CChar](repeating: 0, count: 512)
-        guard let m = tinyasr_load_file(dir.appendingPathComponent(file).path,
+        guard let m = tinyasr_load_file(ModelStore.url(pack).path,
                                         dir.appendingPathComponent("silero_vad.onnx").path, &err, err.count)
         else { throw AppError("Could not load the model: \(String(cString: err))") }
         tinyasr_set_threads(m, 4)
         // Paragraph splitting is optional: transcription still works without it.
         _ = tinyasr_set_para_file(m, dir.appendingPathComponent("tinypar.tpar").path, &err, err.count)
-        models[lang] = m
-        return m
+        // Each pack takes about 120 MB of memory, so keep only two.
+        if loaded.count > 1 { loaded.removeFirst() }
+        loaded.append((pack.file, Model(m)))
+        return loaded.last!.model
     }
 
-    func preload(_ lang: String) throws {
-        if lang == "auto" {
-            _ = try model("en"); _ = try model("fa")
-        } else { _ = try model(lang) }
-    }
+    func preload(_ lang: String) throws { _ = try model(lang) }
+    func unload(_ file: String) { loaded.removeAll { $0.file == file } }
 
     private func detector() throws -> OpaquePointer {
         if let lid { return lid }
@@ -51,8 +62,10 @@ final class Engine {
 
     /// nil when there is no speech.
     private func detect(_ pcm: [Float]) throws -> String? {
+        let installed = ModelStore.installedLanguages()
+        guard !installed.isEmpty else { throw AppError("Download a language first.") }
         var out = [CChar](repeating: 0, count: 32)
-        let r = tinylid_detect(try detector(), pcm, pcm.count, "en,fa", &out, out.count, nil)
+        let r = tinylid_detect(try detector(), pcm, pcm.count, installed.joined(separator: ","), &out, out.count, nil)
         if r < 0 { throw AppError("Language detection failed") }
         return r == 1 ? String(cString: out) : nil
     }
@@ -97,9 +110,10 @@ final class Engine {
             lang = found
         }
         var err = [CChar](repeating: 0, count: 512)
-        guard let f = tinyasr_file_new(try model(lang), lang, 0, &err, err.count)
+        let model = try self.model(lang)
+        guard let f = tinyasr_file_new(model.pointer, lang, 0, &err, err.count)
         else { throw AppError(String(cString: err)) }
-        defer { tinyasr_file_free(f) }
+        defer { tinyasr_file_free(f); withExtendedLifetime(model) {} }
         var text = ""
         func drain() throws {
             while let json = tinyasr_file_next(f) {
@@ -131,12 +145,14 @@ final class LiveSession {
         var guess: String?      // words that may still change; nil when unchanged
     }
     private let session: OpaquePointer
+    private let model: Model // must outlive the session
 
-    fileprivate init(model: OpaquePointer, lang: String) throws {
+    fileprivate init(model: Model, lang: String) throws {
         var err = [CChar](repeating: 0, count: 512)
-        guard let s = tinyasr_session_new(model, lang, nil, 0, 0, &err, err.count)
+        guard let s = tinyasr_session_new(model.pointer, lang, nil, 0, 0, &err, err.count)
         else { throw AppError(String(cString: err)) }
         session = s
+        self.model = model
     }
     deinit { tinyasr_session_free(session) }
 

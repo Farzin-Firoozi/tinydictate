@@ -1,21 +1,12 @@
 import AppKit
 import AVFoundation
 import ServiceManagement
+import SwiftUI
 import UniformTypeIdentifiers
 
-let engine = Engine(modelDir: Bundle.main.resourceURL!.appendingPathComponent("models"))
-
-// Terminal use: TinyDictate --file video.mp4 [en|fa|auto]
-if let i = CommandLine.arguments.firstIndex(of: "--file"), CommandLine.arguments.count > i + 1 {
-    let args = CommandLine.arguments
-    do {
-        print(try engine.transcribe(file: URL(fileURLWithPath: args[i + 1]), lang: args.count > i + 2 ? args[i + 2] : "auto"))
-        exit(0)
-    } catch {
-        FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
-        exit(1)
-    }
-}
+// Homebrew starts the app through a link, so find the resources from the real location.
+let contents = Bundle.main.executableURL!.resolvingSymlinksInPath().deletingLastPathComponent().deletingLastPathComponent()
+let engine = Engine(sharedDir: contents.appendingPathComponent("Resources/models"))
 
 // Test: feed a file as if spoken live, printing what would be typed and when.
 if let i = CommandLine.arguments.firstIndex(of: "--simulate"), CommandLine.arguments.count > i + 2 {
@@ -50,7 +41,9 @@ final class Dictation {
     init(pid: pid_t) { self.pid = pid }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+if let code = CLI.run(CommandLine.arguments) { exit(code) }
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     private let queue = DispatchQueue(label: "tinyasr", qos: .userInitiated)
     private let recorder = Recorder()
     private var item: NSStatusItem!
@@ -60,7 +53,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var current: Dictation?
     private var recording: Bool { current?.listening ?? false }
     private var jobs = 0
-    private var lastText = ""
+    private let state = AppState()
+    private let store = ModelStore()
+    private let popover = NSPopover()
+    private var window: NSWindow?
+    private var clickMonitor: Any?
+    private var lastText: String {
+        get { state.lastText }
+        set { state.lastText = newValue }
+    }
     private var lang: String {
         get { UserDefaults.standard.string(forKey: "language") ?? "auto" }
         set { UserDefaults.standard.set(newValue, forKey: "language") }
@@ -68,19 +69,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ note: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
+        item.button?.target = self
+        item.button?.action = #selector(togglePopover)
+        keys.hotkey = Hotkey.load()
+        setUpPanel()
         updateIcon()
-        AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        NSApp.mainMenu = makeMainMenu()
         waitForAccessibility()
         preload()
+        if !UserDefaults.standard.bool(forKey: "setupDone") { openSetup() }
     }
 
     /// The key listener can only start once Accessibility access has been granted.
     private func waitForAccessibility() {
         guard AXIsProcessTrusted(), keys.start() else {
+            if state.accessibilityAllowed { refresh() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.waitForAccessibility() }
             return
         }
@@ -105,11 +108,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func begin() {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            show(AppError("Allow microphone access in System Settings → Privacy & Security → Microphone."))
+            open(.access)
             return
         }
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
-        let lang = self.lang == "auto" ? Keyboard.layoutLanguage() : self.lang
+        popover.performClose(nil)
+        guard let lang = dictationLanguage() else { open(.languages); return }
         let d = Dictation(pid: front.processIdentifier)
         let audio = queue
         do {
@@ -132,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         bubble.reset()
         updateIcon()
         log("start app=\(front.bundleIdentifier ?? "?") lang=\(lang)")
-        caretQueue.async { Caret.prepare(pid: d.pid) }
+        if d.pid != getpid() { caretQueue.async { Caret.prepare(pid: d.pid) } }
         follow(d)
     }
 
@@ -225,8 +229,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// The chosen language, or the one matching the keyboard layout. nil when nothing is downloaded.
+    private func dictationLanguage() -> String? {
+        let installed = ModelStore.installedLanguages()
+        return installed.contains(lang) ? lang : Languages.match(Keyboard.layoutLanguage(), in: installed)
+    }
+
     private func preload() {
-        let lang = self.lang
+        guard let lang = dictationLanguage() else { return }
         work({ try engine.preload(lang); return "" }) { _ in }
     }
 
@@ -234,6 +244,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let name = recording ? "mic.fill" : jobs > 0 ? "ellipsis.circle" : AXIsProcessTrusted() ? "mic" : "mic.slash"
         item.button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "TinyDictate")
         item.button?.contentTintColor = recording ? .systemRed : nil
+        refresh()
     }
 
     private func show(_ error: Error) {
@@ -244,46 +255,158 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        func add(_ title: String, _ action: Selector?, on: Bool = false, value: String? = nil) {
-            let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            i.target = self; i.state = on ? .on : .off; i.representedObject = value
-            menu.addItem(i)
+    // MARK: Popover
+
+    private func setUpPanel() {
+        store.onChange = { [weak self] in
+            guard let self else { return }
+            // Free the memory of removed languages.
+            self.queue.async { Catalog.packs.filter { !ModelStore.isInstalled($0) }.forEach { engine.unload($0.file) } }
+            if self.lang != "auto", !ModelStore.installedLanguages().contains(self.lang) { self.lang = "auto" }
+            self.refresh()
+            self.preload()
         }
-        if AXIsProcessTrusted() { add("Hold Right Option (⌥) to dictate", nil) }
-        else { add("Allow Accessibility access…", #selector(openAccessibility)) }
-        menu.addItem(.separator())
-        for (code, name) in [("auto", "Follow Keyboard Layout"), ("en", "English"), ("fa", "Persian")] {
-            add(name, #selector(setLanguage(_:)), on: lang == code, value: code)
+        state.allowMicrophone = { [weak self] in
+            if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self?.refresh() } }
+            } else { self?.openSystemSettings("Privacy_Microphone") }
         }
-        menu.addItem(.separator())
-        add("Transcribe Audio or Video…", #selector(transcribeFiles))
-        if !lastText.isEmpty { add("Copy Last Dictation", #selector(copyLast)) }
-        menu.addItem(.separator())
-        add("Open at Login", #selector(toggleLogin), on: SMAppService.mainApp.status == .enabled)
-        add("Quit TinyDictate", #selector(quit))
+        state.allowAccessibility = { [weak self] in
+            // Asking adds the app to the list in System Settings.
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+            self?.openSystemSettings("Privacy_Accessibility")
+        }
+        state.openSettings = { [weak self] in guard let self else { return }; self.open(self.state.tab) }
+        state.openSetup = { [weak self] in self?.openSetup() }
+        state.finishSetup = { [weak self] in
+            UserDefaults.standard.set(true, forKey: "setupDone")
+            self?.window?.close()
+        }
+        state.setLanguage = { [weak self] in self?.lang = $0; self?.refresh(); self?.preload() }
+        state.toggleKeyRecording = { [weak self] in
+            guard let self else { return }
+            self.recordKey(!self.state.recordingKey)
+        }
+        state.copyLast = { [weak self] in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(self?.lastText ?? "", forType: .string)
+        }
+        state.transcribeFiles = { [weak self] in self?.popover.performClose(nil); self?.transcribeFiles() }
+        state.setOpenAtLogin = { [weak self] on in
+            do { if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } }
+            catch { self?.show(error) }
+            self?.refresh()
+        }
+        state.quit = { NSApp.terminate(nil) }
+        let host = NSHostingController(rootView: PanelView(state: state, store: store))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        popover.behavior = .transient
+        popover.delegate = self
     }
 
-    @objc private func openAccessibility() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    private func refresh() {
+        state.microphoneAllowed = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        state.accessibilityAllowed = AXIsProcessTrusted()
+        state.language = lang
+        state.layoutLanguage = Keyboard.layoutLanguage()
+        state.keyName = keys.hotkey.name
+        state.openAtLogin = SMAppService.mainApp.status == .enabled
+        state.status = recording ? .listening
+            : !state.microphoneAllowed || !state.accessibilityAllowed ? .needsAccess
+            : jobs > 0 ? .working : .ready
     }
-    @objc private func setLanguage(_ i: NSMenuItem) {
-        if let code = i.representedObject as? String { lang = code; preload() }
-    }
-    @objc private func copyLast() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(lastText, forType: .string)
-    }
-    @objc private func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch { show(error) }
-    }
-    @objc private func quit() { NSApp.terminate(nil) }
 
-    @objc private func transcribeFiles() {
+    @objc private func togglePopover() {
+        if popover.isShown { popover.performClose(nil); return }
+        guard let button = item.button else { return }
+        refresh()
+        // The app is not activated, so the text field you were in keeps its focus.
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.popover.performClose(nil)
+        }
+    }
+
+    func popoverDidClose(_ note: Notification) {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+        recordKey(false)
+    }
+
+    private func recordKey(_ on: Bool) {
+        state.recordingKey = on
+        keys.onRecorded = !on ? nil : { [weak self] key in
+            guard let self, self.state.recordingKey else { return }
+            if let key { self.keys.hotkey = key; key.save() }
+            self.recordKey(false)
+            self.refresh()
+        }
+    }
+
+    private func openSystemSettings(_ pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!)
+    }
+
+    // MARK: Window
+
+    private func open(_ tab: SettingsView.Tab) {
+        state.tab = tab
+        showWindow(SettingsView(state: state, store: store), title: "TinyDictate Settings")
+    }
+
+    private func openSetup() { showWindow(SetupView(state: state, store: store), title: "Set Up TinyDictate") }
+
+    /// The Dock icon is shown only while a window is open.
+    private func showWindow<V: View>(_ view: V, title: String) {
+        popover.performClose(nil)
+        refresh()
+        let w = window ?? NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        if w.title != title || !w.isVisible {
+            w.contentViewController = NSHostingController(rootView: view)
+            w.title = title
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+        }
+        window = w
+        NSApp.setActivationPolicy(.regular)
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ note: Notification) {
+        recordKey(false)
+        window = nil
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationDidBecomeActive(_ note: Notification) { refresh() }
+
+    func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { open(.general) }
+        return true
+    }
+
+    private func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        func add(_ title: String, _ entries: [(String, Selector, String)]) {
+            let menu = NSMenu(title: title)
+            for (name, action, key) in entries { menu.addItem(withTitle: name, action: action, keyEquivalent: key) }
+            let i = NSMenuItem()
+            i.submenu = menu
+            main.addItem(i)
+        }
+        add("TinyDictate", [("Quit TinyDictate", #selector(NSApplication.terminate(_:)), "q")])
+        add("Edit", [("Cut", #selector(NSText.cut(_:)), "x"), ("Copy", #selector(NSText.copy(_:)), "c"),
+                     ("Paste", #selector(NSText.paste(_:)), "v"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+        add("Window", [("Close", #selector(NSWindow.performClose(_:)), "w")])
+        return main
+    }
+
+    private func transcribeFiles() {
+        guard dictationLanguage() != nil else { open(.languages); return }
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
@@ -294,14 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             work({
                 let text = try engine.transcribe(file: url, lang: lang)
                 guard !text.isEmpty else { throw AppError("No speech found in \(url.lastPathComponent).") }
-                let base = url.deletingPathExtension()
-                var out = base.appendingPathExtension("txt")
-                var n = 2
-                while FileManager.default.fileExists(atPath: out.path) { // never overwrite
-                    out = URL(fileURLWithPath: "\(base.path) \(n).txt"); n += 1
-                }
-                try text.write(to: out, atomically: true, encoding: .utf8)
-                return out.path
+                return try CLI.save(text, beside: url).path
             }) { NSWorkspace.shared.open(URL(fileURLWithPath: $0)) }
         }
     }
