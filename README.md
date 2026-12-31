@@ -4,6 +4,8 @@ A Mac menu bar app for dictation in the languages of TinyASR, including English 
 
 **Early test version.** Live typing is still being tested, mainly in T3 Code.
 
+![A bubble beside the cursor shows words as they are recognised, while the confirmed sentence is already typed](docs/dictation.png)
+
 ## Install
 
 ```bash
@@ -13,6 +15,8 @@ brew install --cask farzin-firoozi/tap/tinydictate
 Needs an Apple Silicon Mac with macOS 13 or later. The app is signed ad hoc and **not notarized** by Apple, because that needs a paid developer account. The Homebrew cask clears the quarantine flag for you.
 
 On first launch, a setup window helps you download languages (about 30–40 MB each), allow Microphone and Accessibility access, and choose your key. After an update, you need to allow Accessibility again.
+
+![Setup: downloading languages and choosing the key to hold](docs/setup.png)
 
 ## Build
 
@@ -35,6 +39,8 @@ open /Applications/TinyDictate.app
 - **Language:** follows your keyboard layout, or choose a downloaded language in the panel.
 - **Audio and video files:** choose **Transcribe Audio or Video…** in the panel. The text is saved next to the file.
 - **Terminal:** `tinydictate video.mp4` prints the text. Add `--lang fa` to choose the language or `--save` to write a `.txt` next to each file.
+
+![The menu bar panel and the Settings window](docs/settings.png)
 
 TinyDictate never presses Return, so it won't send a message for you.
 
